@@ -423,7 +423,7 @@
   // data the old single page showed, narrowed to its own request types and drawn
   // in the client's Work Review Format sheet. `base` is the original review tool
   // (permissions, date filters and the old keys all still work through it).
-  const RV_DIRECT_TYPES = ['customer_credit','customer_debit','cash_receipt','operational_entry'];
+  const RV_DIRECT_TYPES = ['customer_credit','customer_debit','cash_receipt','operational_entry','direct_staff_transfer'];
   const RV_NONCASH_TYPES = ['intra_bank_transfer','inter_staff_credit'];
   const RV_JOURNAL_TYPES = ['customer_credit_journal','customer_debit_journal'];
   const REVIEW_SUB_TOOLS = {
@@ -2675,9 +2675,19 @@ if (approvalRecord.type === 'float_topup') {
 
   async function approveRequestRemote(id, payloadOverride = null) {
     const pendingReq = (state.approvals || []).find(r => r.id === id);
-    if (pendingReq && shouldLockApprovalType(pendingReq.type)) {
+    if (pendingReq && (shouldLockApprovalType(pendingReq.type) || pendingReq.payload?.directStaffTransfer)) {
       const reqDate = approvalBusinessDate(pendingReq.type, pendingReq.payload || {});
       if (isBusinessDateClosed(reqDate)) return defaultResultErr('BUSINESS_DATE_CLOSED', businessDateClosedMessage(reqDate));
+    }
+    if (pendingReq?.type === 'inter_staff_credit' && pendingReq.payload?.sourceAccountId) {
+      const { sourceAccountId, targetAccountId, amount } = pendingReq.payload;
+      const source = state.customers.find(c => c.id === sourceAccountId);
+      const destination = state.customers.find(c => c.id === targetAccountId);
+      if (source?.accountType === 'staff_operational' && destination?.accountType === 'staff_operational' &&
+          (source.id === destination.id || [source, destination].some(account => isCustomerFrozen(account) || account.active === false) ||
+           !Number.isFinite(Number(amount)) || Number(amount) <= 0 || Number(amount) > getStaffOperationalBalance(source.linkedStaffId))) {
+        return defaultResultErr('INVALID_STAFF_TRANSFER', 'Check both operational accounts and the source account’s available balance before approving.');
+      }
     }
     if (!isSupabaseApprovalMode()) { approveRequest(id); return defaultResultOk(true); }
     const staff = currentStaff();
@@ -2933,7 +2943,7 @@ if (approvalRecord.type === 'float_topup') {
         // so no separate credit-side entry is needed here.
         if (req.payload.sourceAccountId || req.payload.sourceAccountNumber) {
           const src = (state.customers || []).find(c => c.id === req.payload.sourceAccountId || c.accountNumber === req.payload.sourceAccountNumber);
-          if (src) {
+          if (src && src.accountType !== 'staff_operational') {
             const fundAmount = Number(req.payload.amount || 0);
             const fundDetails = String(req.payload.note || '').trim() || `Funding transfer to ${req.payload.targetAccountName || 'teller operational account'}`;
             src.transactions ||= [];
@@ -3577,8 +3587,8 @@ function hideProcessing() {
         // Account Opening form for that type. Everything else is unchanged.
         const toolBtn = (t) => module.tools.includes(t) ? `<button class="tool-tab ${state.ui.tool===t?'active':''}" data-tool="${t}" ${hasPermission(t)?'':'disabled'}>${TOOL_LABELS[t]}</button>` : '';
         state.ui.tellerGroupOpen ||= {};
-        const openingTypes = [['customer','Customer Account'],['staff_salary','Staff Account'],['income','Income Account'],['expense','Expenses Account'],['staff_operational','Teller Account'],['treasury','Treasury Account']];
-        const curOpenType = state.ui.tool === 'account_opening' ? ((state.ui.accountOpeningDraft || {}).accountType || 'customer') : '';
+        const openingTypes = [['customer','Customer Account'],['staff_salary','Staff Account'],['income','Income Account'],['expense','Expenses Account'],['staff_operational','Teller Account'],['cash_officer_account','Cash Officer Account'],['treasury','Vault Account']];
+        const curOpenType = state.ui.tool === 'account_opening' ? (state.ui.accountOpeningDraft?.opKind === 'cash_officer' ? 'cash_officer_account' : (state.ui.accountOpeningDraft?.accountType || 'customer')) : '';
         const openingOpen = !!state.ui.tellerGroupOpen.cs_opening || state.ui.tool === 'account_opening';
         const canOpen = hasPermission('account_opening');
         const openingGroup = module.tools.includes('account_opening') ? `<button type="button" class="tool-group-toggle ${openingOpen ? 'open' : ''}" data-posting-group="cs_opening">${TOOL_LABELS.account_opening} <span class="tool-group-caret">${openingOpen ? '▾' : '▸'}</span></button>
@@ -3679,15 +3689,18 @@ function hideProcessing() {
       if (state.ui.tool === nextTool) smoothScrollToOpenedSegment('.workspace-tool-body');
     });
     qq('[data-open-acct-type]').forEach(btn => btn.onclick = () => {
-      const type = btn.dataset.openAcctType;
+      const selected = btn.dataset.openAcctType;
+      const type = selected === 'cash_officer_account' ? 'staff_operational' : selected;
+      const opKind = selected === 'cash_officer_account' ? 'cash_officer' : type === 'staff_operational' ? 'teller' : '';
       const draft = state.ui.accountOpeningDraft ||= {};
-      const isActive = state.ui.tool === 'account_opening' && (draft.accountType || 'customer') === type;
+      const sameType = (draft.accountType || 'customer') === type && (draft.opKind || '') === opKind;
+      const isActive = state.ui.tool === 'account_opening' && sameType;
       if (isActive) {
         state.ui.tool = null;
       } else {
-        if ((draft.accountType || 'customer') !== type) {
+        if (!sameType) {
           draft.accountType = type;
-          draft.opKind = type === 'staff_operational' ? 'teller' : '';
+          draft.opKind = opKind;
           draft.name = '';
           draft.linkedStaffId = '';
           draft.accountNumber = '';
@@ -3806,11 +3819,9 @@ function hideProcessing() {
     const needsStaffLink = isStaffOp; // salary no longer linked to staff
     const isSystemAssigned = acctType !== 'customer';
     // Teller Account (customer-service-opened, 2026-10-11) is the
-    // 'staff_operational' type, linked to one teller. 2026-10-24 (client):
-    // a Treasury Account is no longer linked to a staff member — it is a
-    // business account ('treasury') that money flows in and out of like a
-    // customer account.
-    const opKind = 'teller';
+    // 'staff_operational' type also supports Cash Officers. Vaults use the
+    // separate business account type 'treasury'.
+    const opKind = openingDraft.opKind === 'cash_officer' ? 'cash_officer' : 'teller';
     const staffOptions = (state.staff || [])
       .filter(s => s.is_active !== false && s.active !== false)
       .filter(s => !isStaffOp || isEligibleForOperationalAccount(s, opKind))
@@ -3819,7 +3830,7 @@ function hideProcessing() {
     ).join('');
     return `
       <div class="form-card cs2-card opening-card">
-        <div class="cs2-title">Account Opening — ${({customer:'Customer Account',staff_salary:'Staff Account',income:'Income Account',expense:'Expenses Account',staff_operational:'Teller Account',treasury:'Treasury Account'})[acctType] || 'Customer Account'}</div>
+        <div class="cs2-title">Account Opening — ${({customer:'Customer Account',staff_salary:'Staff Account',income:'Income Account',expense:'Expenses Account',staff_operational:opKind === 'cash_officer' ? 'Cash Officer Account' : 'Teller Account',treasury:'Vault Account'})[acctType] || 'Customer Account'}</div>
         <div class="cs2-stack">
           <div class="cs2-row">
             <div class="cs2-label">${needsStaffLink ? 'Account Display Name' : 'Account Name'}</div>
@@ -4909,7 +4920,8 @@ function hideProcessing() {
       const opEntryHere = a.type === 'operational_entry' && (state.ui.tool === 'appr_direct' || state.ui.tool === 'appr_non_cash')
         && ((/transfer|non.?cash|bank|pos|cheque/i.test(String(a.payload?.paymentMode || a.payload?.paymentMethod || a.payload?.method || a.payload?.mode || ''))) === (state.ui.tool === 'appr_non_cash'));
       const queueType = a.reviewOriginalType || a.type;
-      if (!(subTool ? (subTool.types.includes(queueType) || opEntryHere) : categories[currentSection].includes(queueType))) return false;
+      const directStaffTransfer = queueType === 'inter_staff_credit' && a.payload?.directStaffTransfer;
+      if (!(subTool ? (directStaffTransfer ? state.ui.tool === 'appr_direct' : subTool.types.includes(queueType) || opEntryHere) : categories[currentSection].includes(queueType))) return false;
       if (a.status !== 'pending') return false; // decided items live in Approval History now
       const reqDate = approvalBusinessDate(a.type, a.payload || {});
       // Approval Queue belongs to the CURRENT OPEN business date only.
@@ -4971,6 +4983,7 @@ function hideProcessing() {
   function approvalDetails(a) {
     if (a.reviewAction) return `${escapeHtml(a.reviewAction)} • ${escapeHtml(a.payload?.__review?.reason || '')} • Original ${escapeHtml(a.reviewSourceId)}`;
     const p = a.payload || {};
+    if (a.payload?.directStaffTransfer) return `${money(p.amount)} from ${escapeHtml(p.sourceAccountName || p.sourceAccountNumber || '')} to ${escapeHtml(p.targetAccountName || p.targetAccountNumber || '')}`;
     if (a.type === 'customer_credit') return `${money(p.amount)} to ${escapeHtml(customerName(p.customerId) || p.accountNumber || '')}${chargeSummaryText(p)}${p.details ? ' • ' + escapeHtml(p.details) : ''}`;
     if (a.type === 'customer_debit') return `${money(p.amount)} from ${escapeHtml(customerName(p.customerId) || p.accountNumber || '')}${p.details ? ' • ' + escapeHtml(p.details) : ''}`;
     if (a.type === 'customer_credit_journal' || a.type === 'customer_debit_journal') { const rows = p.rows || p.entries || []; const total = rows.reduce((s,r)=>s+Number(r.amount||0),0); const totalCharges = rows.reduce((s,r)=>s+getTotalChargeAmount(r),0); const attachmentTag = p.fieldNote ? ' • Note attached' : ''; const chargeTag = a.type === 'customer_credit_journal' && totalCharges > 0 ? ` • Total Charge ${money(totalCharges)}` : ''; const formTag = ` • Form ${money(p.formAmount || 0)}`; return `${rows.length} item${rows.length===1?'':'s'} • Total ${money(total)}${formTag}${chargeTag}${attachmentTag}`; }
@@ -5629,7 +5642,7 @@ function nextPaint() {
     const staffIds = new Set(accountsInSegment('tellerng').map(c => c.linkedStaffId).filter(Boolean));
     const tellerFiguresByStaff = [...staffIds].map(id => tellerFigures(id, range));
     const treasuryFiguresByAccount = accountsInSegment('treasury').map(c => periodFigures(c.balance, txItems(c), range));
-    return [['Tellering Balance', tellerFiguresByStaff], ['Treasury Balance', treasuryFiguresByAccount]]
+    return [['Tellering Balance', tellerFiguresByStaff], ['Treasury Vault Balance', treasuryFiguresByAccount]]
       .map(([label, figures]) => [label, figures.reduce((total, f) => ({
         debit: total.debit + f.debit,
         credit: total.credit + f.credit,
@@ -6870,7 +6883,7 @@ function staffLedgerEvents(staffId) {
   const RV_CUSTOMER_WORK_TYPES = ['account_opening', 'account_maintenance', 'account_reactivation', 'account_block', 'account_closure'];
   function reviewSheetHtml(baseTool, inRange, subKey) {
     const def = STAFF_REVIEW_DEFS[baseTool];
-    const itemType = (row) => row.request.reviewOriginalType || row.request.type;
+    const itemType = (row) => row.request.payload?.directStaffTransfer ? 'direct_staff_transfer' : (row.request.reviewOriginalType || row.request.type);
     const keys = reviewSubKeys(baseTool);
     let secs = keys.flatMap(k => REVIEW_SUB_TOOLS[k].sections.map((x, i) => [x[0], x[1], i === 0 ? k : '']));
     const known = new Set(secs.flatMap(x => x[1]));
@@ -6895,6 +6908,10 @@ function staffLedgerEvents(staffId) {
         const req = r.request, p = req.payload || {};
         const type = itemType(r);
         let entries = Array.isArray(p.rows) && p.rows.length ? p.rows : [p];
+        if (type === 'direct_staff_transfer') entries = [
+          { ...p, type: 'debit', customerId: p.sourceAccountId, accountNumber: p.sourceAccountNumber, customerName: p.sourceAccountName, receivedOrPaidBy: p.paidBy },
+          { ...p, type: 'credit', customerId: p.targetAccountId, accountNumber: p.targetAccountNumber, customerName: p.targetAccountName, receivedOrPaidBy: p.receivedBy }
+        ];
         if (type === 'intra_bank_transfer') entries = [
           { ...p, type: 'debit', customerId: p.fromCustomerId || p.sourceCustomerId, accountNumber: p.fromAccountNumber || p.sourceAccountNumber, customerName: p.fromCustomerName || p.sourceAccountName, receivedOrPaidBy: p.paidBy },
           { ...p, type: 'credit', customerId: p.toCustomerId || p.destCustomerId, accountNumber: p.toAccountNumber || p.destAccountNumber, customerName: p.toCustomerName || p.destAccountName, details: p.destDetails || p.details, receivedOrPaidBy: p.receivedBy }
@@ -7725,7 +7742,7 @@ function normalizeStaffLedgerEntryType(row) {
         const linkedStaffId = (byId('openLinkedStaff')?.value || '').trim();
         if (!linkedStaffId) return showToast('Select a staff member to link this account to');
         const linkedStaff = (state.staff || []).find(s => s.id === linkedStaffId);
-        const kind = 'teller';
+        const kind = openingDraft.opKind === 'cash_officer' ? 'cash_officer' : 'teller';
         if (!linkedStaff || !isEligibleForOperationalAccount(linkedStaff, kind)) {
           return showToast(`${linkedStaff?.name || 'This staff member'} is not eligible — they are inactive, already have an operational account, or one is already pending`);
         }
@@ -9412,19 +9429,34 @@ function normalizeStaffLedgerEntryType(row) {
       // Withdrawal) — not only out of Opening Cash/funding. Cash collected
       // from today's credits can be paid out on a debit.
       const manualCharge = kind === 'debit' && Boolean(byId('txManualCharge')?.checked);
-      const tillNow = getTillBreakdown(staff.id, businessDate()).till;
       const accountNumberInput = String(byId('txAcc')?.value || '').trim();
       const customer = getCustomerByAccountNo(accountNumberInput);
       if (!accountNumberInput || !customer) return showToast('Search for customer first');
       const treasuryPosting = customer.accountType === 'treasury';
+      const targetStaff = customer.accountType === 'staff_operational' ? staffById(customer.linkedStaffId) : null;
+      const operationalTransfer = targetStaff && (
+        (staffHasRole(staff, 'cash_officer') && staffHasRole(targetStaff, 'teller')) ||
+        (staffHasRole(staff, 'teller') && staffHasRole(targetStaff, 'cash_officer'))
+      );
+      const ownAccount = operationalTransfer ? state.customers.find(c => c.accountType === 'staff_operational' && c.linkedStaffId === staff.id) : null;
+      if (operationalTransfer && (!ownAccount || ownAccount.id === customer.id || isCustomerFrozen(ownAccount) || ownAccount.active === false)) {
+        return showToast('An active, separate operational account is required for this posting');
+      }
+      const source = kind === 'debit' ? customer : ownAccount;
+      const destination = kind === 'debit' ? ownAccount : customer;
       if (treasuryPosting && !staffHasRole(staff, 'cash_officer') && !isAdminStaff(staff)) {
         return showToast('Only Treasury or Administration can post directly to a Treasury account');
       }
-      if (kind === 'debit' && !manualCharge && !treasuryPosting && tillNow <= 0) return showToast('No cash in your Till to pay out — post a credit or receive a transfer first');
+      const tillNow = kind === 'debit' && !manualCharge && !treasuryPosting && !operationalTransfer
+        ? getTillBreakdown(staff.id, businessDate()).till : 0;
+      if (kind === 'debit' && !manualCharge && !treasuryPosting && !operationalTransfer && tillNow <= 0) return showToast('No cash in your Till to pay out — post a credit or receive a transfer first');
       if (isCustomerFrozen(customer) || customer.active === false) { freezeInactiveCustomer(customer); save(); return showToast(customer.closed ? 'Closed account cannot accept transactions' : 'Frozen account cannot accept transactions'); }
       const amount = Number(byId('txAmount').value || 0);
-      if (!(amount > 0)) return showToast('Enter a valid amount');
-      if (kind === 'debit' && !manualCharge && !treasuryPosting && amount > tillNow + 0.01) return showToast(`Debit exceeds your Till (${money(tillNow)})`);
+      if (!(amount > 0) || !Number.isFinite(amount)) return showToast('Enter a valid amount');
+      if (operationalTransfer && amount > getStaffOperationalBalance(source.linkedStaffId)) {
+        return showToast(`Debit exceeds the available balance in ${source.accountNumber}`);
+      }
+      if (kind === 'debit' && !manualCharge && !treasuryPosting && !operationalTransfer && amount > tillNow + 0.01) return showToast(`Debit exceeds your Till (${money(tillNow)})`);
       // 2026-11-02 (client): an account with no money must not be debited.
       if (kind === 'debit' && !['expense','income','staff_operational'].includes(String(customer.accountType || 'customer')) && amount > Number(customer.balance || 0) + 0.01) {
         return showToast(`Insufficient funds — account balance is ${money(customer.balance || 0)}`);
@@ -9432,7 +9464,7 @@ function normalizeStaffLedgerEntryType(row) {
       if (manualCharge && (customer.accountType || 'customer') !== 'customer') return showToast('Choose a customer account.');
       const bookOnly = manualCharge || treasuryPosting;
       const mode = bookOnly ? 'transfer' : selectedMode();
-      const chargeBreakdown = kind === 'credit' && !treasuryPosting && customer.accountType !== 'income' ? collectChargeBreakdownFromUi('single', amount) : [];
+      const chargeBreakdown = kind === 'credit' && !treasuryPosting && !operationalTransfer && customer.accountType !== 'income' ? collectChargeBreakdownFromUi('single', amount) : [];
       const totalChargeAmount = chargeBreakdown.reduce((sum, row) => sum + Number(row.amount || 0), 0);
       const customerCreditAmount = kind === 'credit' ? Math.max(0, amount - totalChargeAmount) : amount;
       // Snapshot form values NOW before confirmAction closes the modal (blur events
@@ -9462,7 +9494,15 @@ function normalizeStaffLedgerEntryType(row) {
         showProcessing('Sending request...');
         await nextPaint();
         try {
-          const result = await submitApprovalThroughGateway(kind === 'credit' ? 'customer_credit' : 'customer_debit', {
+          const result = operationalTransfer
+            ? await submitApprovalThroughGateway('inter_staff_credit', {
+                staffId: staff.id, staffName: staff.name, date: businessDate(),
+                sourceAccountId: source.id, sourceAccountNumber: source.accountNumber, sourceAccountName: source.name,
+                targetAccountId: destination.id, targetAccountNumber: destination.accountNumber, targetAccountName: destination.name,
+                amount, note: _details, paidBy: _counterparty, receivedBy: _counterparty,
+                paymentMode: 'cash', fundingSource: 'treasury_balance', directStaffTransfer: true
+              })
+            : await submitApprovalThroughGateway(kind === 'credit' ? 'customer_credit' : 'customer_debit', {
             customerId: customer.id,
             customerName: customer.name,
             accountNumber: customer.accountNumber,
@@ -11380,8 +11420,9 @@ function syncApprovedFormFromApprovalRecord(approvalRecord) {
       const debt = Number(ensureStaffAccount(st.id).debtBalance || 0);
       if (debt > 0) warnings.push(`Outstanding debt of ₦${money(debt)} stays tied to ${name}.`);
     }
-    // 2026-10-24: Treasury officers work from business Treasury accounts —
-    // no personal operational account is opened for them.
+    if (newRole === 'cash_officer' && !staffOperationalAccountNumber(st.id)) {
+      infos.push(`Open ${name}'s Cash Officer Account under Customer Service → Account Opening if it isn’t provisioned automatically.`);
+    }
     if (CASH_HANDLING_ROLES.includes(newRole) && newRole !== 'cash_officer') {
       const hasOp = (state.customers || []).some(c => c.accountType === 'staff_operational' && c.linkedStaffId === st.id);
       if (newRole === 'teller') infos.push(hasOp ? `${name}'s existing Teller Account will be re-used (same account number and balance).` : `${name}'s Teller Account is opened by Customer Service: Account Opening > Teller Account.`);
@@ -11397,6 +11438,7 @@ function syncApprovedFormFromApprovalRecord(approvalRecord) {
   // role, no account yet and no account-opening request already pending.
   function isEligibleForOperationalAccount(staff, kind) {
     if (!staff || staff.active === false || staff.is_active === false) return false;
+    if (kind === 'cash_officer' && !staffHasRole(staff, 'cash_officer')) return false;
     // 2026-11-11 (client): any active staff member can be given a Teller account — the
     // list is no longer limited to people whose role is Teller. (The account is still
     // one per person, for life.)

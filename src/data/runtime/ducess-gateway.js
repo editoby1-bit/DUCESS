@@ -54,10 +54,10 @@ const ROLE_DEFAULT_TOOLS = {
   // 2026-10-29 (client): a Teller Account is NOT opened automatically when the
   // Teller role is assigned any more — Customer Service opens it in Account
   // Opening > Teller Account (so the newly assigned teller appears in that list).
-  const CASH_ROLES = ['admin_officer'];
+  const CASH_ROLES = ['admin_officer', 'cash_officer'];
   function operationalDisplayName(roleCode, fullName) {
     const firstName = String(fullName || '').trim().split(/\s+/)[0] || fullName;
-    return roleCode === 'cash_officer' ? `TREASURY ${firstName}` : roleCode === 'admin_officer' ? `ADMIN ${firstName}` : `TELLER ${fullName}`;
+    return roleCode === 'cash_officer' ? `CASH OFFICER ${firstName}` : roleCode === 'admin_officer' ? `ADMIN ${firstName}` : `TELLER ${fullName}`;
   }
   function normalizeRoleAssignment(raw) {
     if (!raw) return null;
@@ -1537,6 +1537,29 @@ if (inserted.error) {
         // staff side a ledger line; both are written together.
         const srcKind = payload.sourceAccountId || payload.sourceAccountNumber ? await postingAccountKind(payload.sourceAccountId, payload.sourceAccountNumber) : null;
         const dstKind = await postingAccountKind(payload.targetAccountId, payload.targetAccountNumber);
+        if (payload.directStaffTransfer || (srcKind?.type === 'staff_operational' && dstKind?.type === 'staff_operational')) {
+          if (srcKind?.type !== 'staff_operational' || dstKind?.type !== 'staff_operational' ||
+              !srcKind.linkedStaffId || !dstKind.linkedStaffId || srcKind.linkedStaffId === dstKind.linkedStaffId ||
+              !Number.isFinite(amount) || amount <= 0) {
+            return defaultResult.err('INVALID_STAFF_TRANSFER', 'Choose two different operational accounts and a positive amount.');
+          }
+          if (payload.directStaffTransfer && ![srcKind.linkedStaffId, dstKind.linkedStaffId].includes(requestRow.requested_by_staff_id)) {
+            return defaultResult.err('INVALID_STAFF_TRANSFER', 'Direct posting must use your own operational account on one side.');
+          }
+          // The approved request contains both accounts. The teller and Cash Officer
+          // statements derive both movements from it; the ledger stores one receipt.
+          plan.requiresAtomicCommit = true;
+          const ledgerResult = await insertStaffCashLedgerEntry({
+            approvalRequestId: requestRow.id, staffId: dstKind.linkedStaffId,
+            entryType: 'inter_staff_credit', amount, delta: amount,
+            note: payload.note || `Transfer from ${srcKind.accountNumber} to ${dstKind.accountNumber}`,
+            floatDate: payload.date || null,
+            createdByStaffId: requestRow.requested_by_staff_id || null,
+            approvedByStaffId: approver?.staffId || null,
+          }, plan);
+          if (!ledgerResult.ok) return ledgerResult;
+          return defaultResult.ok({ posted: true, requestType: type, transactions: [], cashLedger: ledgerResult.data, decisionNote: decisionNote || '' });
+        }
         const srcIsBusiness = !!srcKind && srcKind.type !== 'staff_operational';
         const dstIsBusiness = !!dstKind && dstKind.type !== 'staff_operational';
         if (srcIsBusiness || dstIsBusiness) {
@@ -2178,7 +2201,7 @@ return defaultResult.ok(normalizeApprovalRecord(data));
         created_at: new Date().toISOString(),
       };
       const paired = Boolean(current.data.payload?.pairedPosting);
-      if (commitRpcAvailable || paired) {
+      if (commitRpcAvailable || paired || plan.requiresAtomicCommit) {
         const { data, error: rpcError } = await client.rpc(paired ? 'ducess_commit_paired_posting' : 'ducess_commit_posting', {
           p_request_id: requestId,
           p_transactions: plan.transactions.map(t => ({ row: t.row, delta: t.delta, seed_balance: t.seedBalance })),
@@ -2194,6 +2217,7 @@ return defaultResult.ok(normalizeApprovalRecord(data));
         if (paired) return defaultResult.err('ATOMIC_POSTING_REQUIRED', 'This posting requires the 2026-11-25-paired-posting.sql database migration.');
         commitRpcAvailable = false;
       }
+      if (plan.requiresAtomicCommit) return defaultResult.err('ATOMIC_POSTING_REQUIRED', 'Operational transfers require the atomic posting database migration.');
       const running = new Map();
       for (const t of plan.transactions) {
         const key = String(t.accountId);
