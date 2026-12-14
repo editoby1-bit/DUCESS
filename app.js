@@ -3356,10 +3356,6 @@ if (approvalRecord.type === 'float_topup') {
     const roleEl = byId('staffRoleDisplay');
     if (nameEl) nameEl.textContent = activeStaff?.name || '';
     if (roleEl) roleEl.textContent = staffRoleLabels(activeStaff);
-    const tellerEl = byId('staffTellerDisplay');
-    if (tellerEl) tellerEl.textContent = activeStaff ? `Teller ID: ${tellerIdLabel(activeStaff)}` : '';
-    const accountEl = byId('staffAccountDisplay');
-    if (accountEl) accountEl.textContent = activeStaff ? `Account Number: ${staffOperationalAccountNumber(activeStaff.id) || '—'}` : '';
     byId('btnCOD').onclick = () => canCloseBusinessDay() ? confirmAction(`Close business date ${businessDate()}? This will open ${nextDate(businessDate())}.`, openCODModal) : showToast('Only Approval Officer or Admin can close day');
     byId('btnCOD').disabled = !canCloseBusinessDay();
     if (byId('btnLogout') && isSupabaseApprovalMode()) {
@@ -3454,6 +3450,11 @@ function hideProcessing() {
   function renderModules() {
     const current = state.ui.module;
     const moduleOrder = ['customer_service','tellering','cash_officer','approvals','administration'];
+    const staff = state.staff.find(s => s.id === state.activeStaffId);
+    const staffIdentity = staff ? `<div class="dashboard-staff-id">
+      <span id="staffTellerDisplay">Teller ID: ${escapeHtml(tellerIdLabel(staff))}</span>
+      <span id="staffAccountDisplay">Account Number: ${escapeHtml(staffOperationalAccountNumber(staff.id) || '—')}</span>
+    </div>` : '';
     byId('moduleGrid').innerHTML = `<div class="module-grid-title">DASHBOARD</div><div class="module-hub"><img src="logo.png" alt="Ducess Enterprises" class="module-hub-logo"></div>` + moduleOrder.map((key) => {
       const m = MODULES[key];
       const allowed = moduleAllowed(key);
@@ -3461,7 +3462,7 @@ function hideProcessing() {
         <div class="module-icon">${m.icon}</div>
         <div class="module-title">${m.title}</div>
       </div>`;
-    }).join('') + (currentStaff() && !hasAssignedRole(currentStaff()) ? `<div class="note" style="grid-column:1/-1;margin-top:12px">No role has been assigned to your staff profile yet, so no sections are available. Ask an Administrative Officer to assign you a role.</div>` : '');
+    }).join('') + staffIdentity + (currentStaff() && !hasAssignedRole(currentStaff()) ? `<div class="note" style="grid-column:1/-1;margin-top:12px">No role has been assigned to your staff profile yet, so no sections are available. Ask an Administrative Officer to assign you a role.</div>` : '');
     qq('.module-card').forEach(card => {
       card.onclick = () => {
         const key = card.dataset.module;
@@ -3836,7 +3837,7 @@ function hideProcessing() {
             <div class="cs2-label">${needsStaffLink ? 'Account Display Name' : 'Account Name'}</div>
             <div class="cs2-input-wrap cs2-wide">
               ${isStaffOp
-                ? `<div class="display-field" id="openNameDisplay">${escapeHtml(String(openingDraft.name || 'Select a teller below'))}</div><input type="hidden" id="openName" value="${escapeHtml(String(openingDraft.name || ''))}">`
+                ? `<div class="display-field" id="openNameDisplay">${escapeHtml(String(openingDraft.name || (opKind === 'cash_officer' ? 'Select a Cash Officer below' : 'Select a teller below')))}</div><input type="hidden" id="openName" value="${escapeHtml(String(openingDraft.name || ''))}">`
                 : `<input id="openName" class="entry-input cs2-input" value="${escapeHtml(String(openingDraft.name || ''))}" autocomplete="off"
                >`}
             </div>
@@ -3846,7 +3847,7 @@ function hideProcessing() {
             <div class="cs2-label">Link to Staff Member</div>
             <div class="cs2-input-wrap cs2-wide">
               <select id="openLinkedStaff" class="entry-input cs2-input">
-                <option value="">— Select Teller Staff Member —</option>
+                <option value="">— Select ${opKind === 'cash_officer' ? 'Cash Officer' : 'Teller Staff Member'} —</option>
                 ${staffOptions}
               </select>
             </div>
@@ -7667,7 +7668,7 @@ function normalizeStaffLedgerEntryType(row) {
       openingDraft.linkedStaffId = linkedStaffSelect.value;
       if ((openingDraft.accountType || 'customer') === 'staff_operational') {
         const linkedStaff = (state.staff || []).find(s => s.id === linkedStaffSelect.value);
-        openingDraft.name = linkedStaff ? `TELLER ${String(linkedStaff.name || '').toUpperCase()}` : '';
+        openingDraft.name = linkedStaff ? `${openingDraft.opKind === 'cash_officer' ? 'CASH OFFICER' : 'TELLER'} ${String(linkedStaff.name || '').toUpperCase()}` : '';
         save();
         renderWorkspace();
       }
