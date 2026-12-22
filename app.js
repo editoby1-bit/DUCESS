@@ -3588,7 +3588,7 @@ function hideProcessing() {
         // Account Opening form for that type. Everything else is unchanged.
         const toolBtn = (t) => module.tools.includes(t) ? `<button class="tool-tab ${state.ui.tool===t?'active':''}" data-tool="${t}" ${hasPermission(t)?'':'disabled'}>${TOOL_LABELS[t]}</button>` : '';
         state.ui.tellerGroupOpen ||= {};
-        const openingTypes = [['customer','Customer Account'],['staff_salary','Staff Account'],['income','Income Account'],['expense','Expenses Account'],['staff_operational','Teller Account'],['cash_officer_account','Cash Officer Account'],['treasury','Vault Account']];
+        const openingTypes = [['customer','Customer Account'],['staff_salary','Staff Account'],['income','Income Account'],['expense','Expenses Account'],['staff_operational','Teller Account'],['cash_officer_account','Cash Officer Account'],['treasury','Treasury Account']];
         const curOpenType = state.ui.tool === 'account_opening' ? (state.ui.accountOpeningDraft?.opKind === 'cash_officer' ? 'cash_officer_account' : (state.ui.accountOpeningDraft?.accountType || 'customer')) : '';
         const openingOpen = !!state.ui.tellerGroupOpen.cs_opening || state.ui.tool === 'account_opening';
         const canOpen = hasPermission('account_opening');
@@ -3831,7 +3831,7 @@ function hideProcessing() {
     ).join('');
     return `
       <div class="form-card cs2-card opening-card">
-        <div class="cs2-title">Account Opening — ${({customer:'Customer Account',staff_salary:'Staff Account',income:'Income Account',expense:'Expenses Account',staff_operational:opKind === 'cash_officer' ? 'Cash Officer Account' : 'Teller Account',treasury:'Vault Account'})[acctType] || 'Customer Account'}</div>
+        <div class="cs2-title">Account Opening — ${({customer:'Customer Account',staff_salary:'Staff Account',income:'Income Account',expense:'Expenses Account',staff_operational:opKind === 'cash_officer' ? 'Cash Officer Account' : 'Teller Account',treasury:'Treasury Account'})[acctType] || 'Customer Account'}</div>
         <div class="cs2-stack">
           <div class="cs2-row">
             <div class="cs2-label">${needsStaffLink ? 'Account Display Name' : 'Account Name'}</div>
@@ -3850,6 +3850,7 @@ function hideProcessing() {
                 <option value="">— Select ${opKind === 'cash_officer' ? 'Cash Officer' : 'Teller Staff Member'} —</option>
                 ${staffOptions}
               </select>
+              ${opKind === 'cash_officer' && !staffOptions ? '<div class="note">No eligible Cash Officer. Assign the role first, or check whether the officer already has an operational account or a pending request.</div>' : ''}
             </div>
           </div>
           ` : ''}
@@ -5643,7 +5644,7 @@ function nextPaint() {
     const staffIds = new Set(accountsInSegment('tellerng').map(c => c.linkedStaffId).filter(Boolean));
     const tellerFiguresByStaff = [...staffIds].map(id => tellerFigures(id, range));
     const treasuryFiguresByAccount = accountsInSegment('treasury').map(c => periodFigures(c.balance, txItems(c), range));
-    return [['Tellering Balance', tellerFiguresByStaff], ['Treasury Vault Balance', treasuryFiguresByAccount]]
+    return [['Tellering Balance', tellerFiguresByStaff], ['Treasury Balance', treasuryFiguresByAccount]]
       .map(([label, figures]) => [label, figures.reduce((total, f) => ({
         debit: total.debit + f.debit,
         credit: total.credit + f.credit,
@@ -7590,17 +7591,18 @@ function normalizeStaffLedgerEntryType(row) {
     const previewEl = byId('openAccountNumberPreview');
     if (previewEl) {
       const previewType = previewEl.dataset.previewType;
+      const opKind = openingDraft.opKind;
       (async () => {
         try {
-          const result = await gateway.customers.peekSystemAccountNumber(previewType);
+          const result = await gateway.customers.peekSystemAccountNumber(previewType, opKind);
           const el = byId('openAccountNumberPreview');
-          if (!el || el.dataset.previewType !== previewType) return; // form moved on since the fetch started
+          if (el !== previewEl || state.ui.accountOpeningDraft?.opKind !== opKind) return; // form moved on since the fetch started
           el.innerHTML = result?.ok && result.data
             ? `Account Number:&nbsp;<strong>${escapeHtml(result.data)}</strong>`
             : `Account Number:&nbsp;<strong>assigned on submit</strong>`;
         } catch (err) {
           const el = byId('openAccountNumberPreview');
-          if (el) el.innerHTML = `Account Number:&nbsp;<strong>assigned on submit</strong>`;
+          if (el === previewEl) el.innerHTML = `Account Number:&nbsp;<strong>assigned on submit</strong>`;
         }
       })();
     }
@@ -7785,14 +7787,14 @@ function normalizeStaffLedgerEntryType(row) {
       // seen the (non-consuming) preview inline on the form before this
       // point, so the confirm prompt itself can stay plain.
       const confirmMessage = acctType === 'staff_operational'
-        ? `Open a Teller account for ${payload.linkedStaffName}? The account will be permanently linked to this staff member.`
+        ? `Open a ${payload.opKind === 'cash_officer' ? 'Cash Officer' : 'Teller'} account for ${payload.linkedStaffName}? The account will be permanently linked to this staff member.`
         : `Submit ${acctType.replace('_',' ')} account opening request?`;
 
       confirmAction(confirmMessage, async () => {
         showProcessing(payload.systemAssigned ? 'Assigning account number...' : 'Sending request...'); await nextPaint();
         try {
           if (payload.systemAssigned) {
-            const numResult = await gateway.customers.generateSystemAccountNumber(acctType);
+            const numResult = await gateway.customers.generateSystemAccountNumber(acctType, payload.opKind);
             if (!numResult?.ok || !numResult.data) {
               return showToast(numResult?.error?.message || 'Could not assign an account number — try again');
             }
@@ -9434,14 +9436,16 @@ function normalizeStaffLedgerEntryType(row) {
       const customer = getCustomerByAccountNo(accountNumberInput);
       if (!accountNumberInput || !customer) return showToast('Search for customer first');
       const treasuryPosting = customer.accountType === 'treasury';
-      const targetStaff = customer.accountType === 'staff_operational' ? staffById(customer.linkedStaffId) : null;
+      const targetStaff = customer.accountType === 'staff_operational'
+        ? state.staff.find(member => [member.id, getStaffBackendId(member), member.staffCode].includes(customer.linkedStaffId))
+        : null;
       const operationalTransfer = targetStaff && (
         (staffHasRole(staff, 'cash_officer') && staffHasRole(targetStaff, 'teller')) ||
         (staffHasRole(staff, 'teller') && staffHasRole(targetStaff, 'cash_officer'))
       );
-      const ownAccount = operationalTransfer ? state.customers.find(c => c.accountType === 'staff_operational' && c.linkedStaffId === staff.id) : null;
+      const ownAccount = operationalTransfer ? state.customers.find(c => c.accountType === 'staff_operational' && [staff.id, getStaffBackendId(staff), staff.staffCode].includes(c.linkedStaffId)) : null;
       if (operationalTransfer && (!ownAccount || ownAccount.id === customer.id || isCustomerFrozen(ownAccount) || ownAccount.active === false)) {
-        return showToast('An active, separate operational account is required for this posting');
+        return showToast('Open or activate your operational account before posting to another staff member');
       }
       const source = kind === 'debit' ? customer : ownAccount;
       const destination = kind === 'debit' ? ownAccount : customer;
@@ -9452,7 +9456,7 @@ function normalizeStaffLedgerEntryType(row) {
         ? getTillBreakdown(staff.id, businessDate()).till : 0;
       if (kind === 'debit' && !manualCharge && !treasuryPosting && !operationalTransfer && tillNow <= 0) return showToast('No cash in your Till to pay out — post a credit or receive a transfer first');
       if (isCustomerFrozen(customer) || customer.active === false) { freezeInactiveCustomer(customer); save(); return showToast(customer.closed ? 'Closed account cannot accept transactions' : 'Frozen account cannot accept transactions'); }
-      const amount = Number(byId('txAmount').value || 0);
+      const amount = parseAmountInput('txAmount');
       if (!(amount > 0) || !Number.isFinite(amount)) return showToast('Enter a valid amount');
       if (operationalTransfer && amount > getStaffOperationalBalance(source.linkedStaffId)) {
         return showToast(`Debit exceeds the available balance in ${source.accountNumber}`);
