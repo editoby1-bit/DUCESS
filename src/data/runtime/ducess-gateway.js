@@ -55,6 +55,10 @@ const ROLE_DEFAULT_TOOLS = {
   // Teller role is assigned any more — Customer Service opens it in Account
   // Opening > Teller Account (so the newly assigned teller appears in that list).
   const CASH_ROLES = ['admin_officer', 'cash_officer'];
+  function cashOfficerAccountNumber(number) {
+    return String(number || '').replace(/^T(?=\d)/i, 'CO');
+  }
+
   function operationalDisplayName(roleCode, fullName) {
     const firstName = String(fullName || '').trim().split(/\s+/)[0] || fullName;
     return roleCode === 'cash_officer' ? `CASH OFFICER ${firstName}` : roleCode === 'admin_officer' ? `ADMIN ${firstName}` : `TELLER ${fullName}`;
@@ -1359,6 +1363,9 @@ function subscribeRealtime() {
     generatedAccountNumber = seqData || '';
   }
 
+  if (acctType === 'staff_operational' && payload.opKind === 'cash_officer') {
+    generatedAccountNumber = cashOfficerAccountNumber(generatedAccountNumber);
+  }
   if (!generatedAccountNumber) {
     return defaultResult.err('ACCOUNT_NUMBER_REQUIRED',
       acctType === 'customer'
@@ -1373,12 +1380,19 @@ function subscribeRealtime() {
     if (existing.data) return defaultResult.ok({ posted: true, requestType: type, transactions: [], cashLedger: null, customer: existing.data, decisionNote: decisionNote || '', alreadyPosted: true });
   }
 
+  let operationalStaffId = null;
   // Operational accounts are permanently tied to ONE staff member (2026-10-11):
   // refuse a second one for the same person — whichever role they hold now.
   if (acctType === 'staff_operational') {
     if (!payload.linkedStaffId) return defaultResult.err('STAFF_LINK_REQUIRED', 'An operational account must be linked to a staff member.');
-    const existingOp = await client.from(customersTable).select('id, account_number').eq('account_type', 'staff_operational').eq('linked_staff_id', payload.linkedStaffId).limit(1).maybeSingle();
+    const linkedStaffId = await resolveStaffUuid(client, payload.linkedStaffId);
+    if (!linkedStaffId) return defaultResult.err('STAFF_LINK_REQUIRED', 'The selected staff member could not be resolved.');
+    const existingOp = await client.from(customersTable).select(customersSelect).eq('account_type', 'staff_operational').eq('linked_staff_id', linkedStaffId).limit(1).maybeSingle();
     if (existingOp.error) return defaultResult.err('STAFF_LINK_CHECK_FAILED', 'Could not verify existing operational account for this staff member.', existingOp.error);
+    operationalStaffId = linkedStaffId;
+    if (existingOp.data && existingOp.data.account_number === generatedAccountNumber) {
+      return defaultResult.ok({ posted: true, requestType: type, transactions: [], cashLedger: null, customer: existingOp.data, decisionNote: decisionNote || '', alreadyPosted: true });
+    }
     if (existingOp.data) return defaultResult.err('STAFF_ALREADY_LINKED', `This staff member already has operational account ${existingOp.data.account_number}. It stays permanently linked to them.`, existingOp.data);
   }
 
@@ -1396,7 +1410,7 @@ function subscribeRealtime() {
     status: 'active',
     account_type: acctType,
     display_name: payload.name || fullName,
-    linked_staff_id: payload.linkedStaffId || null,
+    linked_staff_id: operationalStaffId || payload.linkedStaffId || null,
     // Classification-only role tag for staff_salary accounts (2026-08-14) —
     // NOT a link to any specific staff record, just what the account holder's
     // role is, so it can be filtered on the Staff Salary Balance report.
@@ -1543,7 +1557,7 @@ if (inserted.error) {
               !Number.isFinite(amount) || amount <= 0) {
             return defaultResult.err('INVALID_STAFF_TRANSFER', 'Choose two different operational accounts and a positive amount.');
           }
-          if (payload.directStaffTransfer && ![srcKind.linkedStaffId, dstKind.linkedStaffId].includes(requestRow.requested_by_staff_id)) {
+          if (payload.directStaffTransfer && ![srcKind.linkedStaffId, dstKind.linkedStaffId].includes(await resolveStaffUuid(client, requestRow.requested_by_staff_id))) {
             return defaultResult.err('INVALID_STAFF_TRANSFER', 'Direct posting must use your own operational account on one side.');
           }
           // The approved request contains both accounts. The teller and Cash Officer
@@ -2105,7 +2119,7 @@ return defaultResult.ok(normalizeApprovalRecord(data));
         const requestPayload = requestRow?.payload || {};
         const isStaffCreditDebit = (requestRow?.request_type === 'customer_credit' || requestRow?.request_type === 'customer_debit') && (requestPayload.accountType === 'staff' || requestPayload.accountType === 'staff_wallet');
         const isStaffJournal = (requestRow?.request_type === 'customer_credit_journal' || requestRow?.request_type === 'customer_debit_journal') && Array.isArray(requestPayload.rows) && requestPayload.rows.length > 0 && requestPayload.rows.some(r => r.accountType === 'staff' || r.accountType === 'staff_wallet');
-        if (!requestPayload.pairedPosting && !requestPayload.bookOnly && !isStaffCreditDebit && !isStaffJournal) {
+        if (!requestPayload.pairedPosting && !requestPayload.directStaffTransfer && requestPayload.opKind !== 'cash_officer' && !requestPayload.bookOnly && !isStaffCreditDebit && !isStaffJournal) {
           const { data, error: rpcError } = await client.rpc(approvalPostingRpc, {
             p_request_id: payload.requestId,
             p_approved_by_staff_id: approver.staffId,
@@ -2217,7 +2231,7 @@ return defaultResult.ok(normalizeApprovalRecord(data));
         if (paired) return defaultResult.err('ATOMIC_POSTING_REQUIRED', 'This posting requires the 2026-11-25-paired-posting.sql database migration.');
         commitRpcAvailable = false;
       }
-      if (plan.requiresAtomicCommit) return defaultResult.err('ATOMIC_POSTING_REQUIRED', 'Operational transfers require the atomic posting database migration.');
+      if (plan.requiresAtomicCommit) return defaultResult.err('ATOMIC_POSTING_REQUIRED', 'Operational transfers require sql/2026-10-22-fix-b-atomic-posting.sql to be applied in Supabase.');
       const running = new Map();
       for (const t of plan.transactions) {
         const key = String(t.accountId);
@@ -2883,7 +2897,7 @@ return defaultResult.ok(normalizeApprovalRecord(data));
         const { data: seqData, error: seqError } = await client.rpc('generate_staff_operational_account_number');
         if (seqError || !seqData) return { account: null, error: seqError?.message || 'Failed to generate operational account number.' };
         const acctInsert = await client.from(customersTable).insert({
-          account_number: seqData,
+          account_number: roleCode === 'cash_officer' ? cashOfficerAccountNumber(seqData) : seqData,
           full_name: fullName,
           display_name: operationalDisplayName(roleCode, fullName),
           phone: '',
@@ -3347,7 +3361,7 @@ return defaultResult.ok(normalizeApprovalRecord(data));
     // logic is untouched — it already checks "is a number already present?"
     // before generating one, so passing a pre-generated number through the
     // payload is handled correctly with zero changes needed there.
-    async function generateSystemAccountNumber(acctType) {
+    async function generateSystemAccountNumber(acctType, opKind) {
       if (!canUseSupabase()) return defaultResult.err('NOT_SUPPORTED', 'System account number generation requires Supabase mode.');
       const rpcName = {
         staff_operational: 'generate_staff_operational_account_number',
@@ -3359,7 +3373,7 @@ return defaultResult.ok(normalizeApprovalRecord(data));
       if (!rpcName) return defaultResult.err('INVALID_ACCOUNT_TYPE', `No system-assigned number generator for account type "${acctType}".`);
       const { data, error: rpcError } = await client.rpc(rpcName);
       if (rpcError || !data) return defaultResult.err('ACCOUNT_NUMBER_GENERATION_FAILED', 'Could not generate account number — check database sequences.', rpcError);
-      return defaultResult.ok(data);
+      return defaultResult.ok(acctType === 'staff_operational' && opKind === 'cash_officer' ? cashOfficerAccountNumber(data) : data);
     }
 
     // SURGICAL ADDITION 2026-08-26 (client correction): the function above
@@ -3371,7 +3385,7 @@ return defaultResult.ok(normalizeApprovalRecord(data));
     // repeatedly for a live on-form preview. The REAL number is only
     // assigned by generateSystemAccountNumber above, called once, at
     // actual submission — never for preview purposes.
-    async function peekSystemAccountNumber(acctType) {
+    async function peekSystemAccountNumber(acctType, opKind) {
       if (!canUseSupabase()) return defaultResult.err('NOT_SUPPORTED', 'System account number preview requires Supabase mode.');
       const rpcName = {
         staff_operational: 'peek_staff_operational_account_number',
@@ -3383,7 +3397,7 @@ return defaultResult.ok(normalizeApprovalRecord(data));
       if (!rpcName) return defaultResult.err('INVALID_ACCOUNT_TYPE', `No system-assigned number preview for account type "${acctType}".`);
       const { data, error: rpcError } = await client.rpc(rpcName);
       if (rpcError || !data) return defaultResult.err('ACCOUNT_NUMBER_PREVIEW_FAILED', 'Could not preview account number.', rpcError);
-      return defaultResult.ok(data);
+      return defaultResult.ok(acctType === 'staff_operational' && opKind === 'cash_officer' ? cashOfficerAccountNumber(data) : data);
     }
 
     async function listStaffSalaryAccounts() {
