@@ -4229,10 +4229,26 @@ function hideProcessing() {
   // 2026-11-02 (client): the journal date is typed by the teller (may be a past
   // date); the business date is system-set and not editable. Returns an error
   // message or ''.
+  function normalizeJournalDate(value) {
+    const text = String(value || '').trim();
+    const parts = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(text);
+    if (!parts) return text;
+    const [, day, month, year] = parts;
+    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+  }
+
+  function journalDateInputValue(value) {
+    const text = String(value || '');
+    const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+    return parts ? `${parts[3]}/${parts[2]}/${parts[1]}` : text;
+  }
+
   function validateJournalDate(value) {
     const v = String(value || '').trim();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return 'Enter the Journal Date';
-    if (Number.isNaN(Date.parse(v + 'T12:00:00Z'))) return 'Enter a valid Journal Date';
+    if (!v) return 'Enter the Journal Date';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return 'Enter the Journal Date in DD/MM/YYYY format';
+    const parsed = new Date(v + 'T12:00:00Z');
+    if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== v) return 'Enter a valid Journal Date';
     return '';
   }
   async function submitJournalRows(kind, staffId, staffName, formAmount, formPaymentMode, rows, fieldNote, journalNumber, funding, meta) {
@@ -4765,7 +4781,7 @@ function hideProcessing() {
               <div class="jr-cell"><input id="journalConfirmedBy" class="entry-input" value="${escapeHtml(String(telleringDraft.journalConfirmedBy || ''))}"></div>
 
               <div class="jr-label">Journal Date</div>
-              <div class="jr-cell"><input id="journalDate" class="entry-input" type="date" lang="en-GB" value="${escapeHtml(String(telleringDraft.journalDate || ''))}"></div>
+              <div class="jr-cell"><input id="journalDate" class="entry-input" type="text" placeholder="DD/MM/YYYY" aria-label="Journal Date (DD/MM/YYYY)" value="${escapeHtml(journalDateInputValue(telleringDraft.journalDate))}"></div>
               <div class="jr-label">Journal Description</div>
               <div class="jr-cell"><input id="journalDescription" class="entry-input" value="${escapeHtml(String(telleringDraft.journalDescription || ''))}"></div>
               <div class="jr-label">Journal Value</div>
@@ -9233,7 +9249,7 @@ function normalizeStaffLedgerEntryType(row) {
     }
     if (byId('journalDescription')) byId('journalDescription').oninput = () => { telleringDraft.journalDescription = byId('journalDescription').value || ''; };
     if (byId('journalConfirmedBy')) byId('journalConfirmedBy').oninput = () => { telleringDraft.journalConfirmedBy = byId('journalConfirmedBy').value || ''; };
-    if (byId('journalDate')) byId('journalDate').onchange = () => { telleringDraft.journalDate = byId('journalDate').value || ''; };
+    if (byId('journalDate')) byId('journalDate').oninput = () => { telleringDraft.journalDate = byId('journalDate').value || ''; };
     if (byId('journalCounterparty')) {
       // SURGICAL FIX 2026-09-03: persist the whole-journal Received By/Paid
       // To value so it survives re-renders across multiple "Add to Journal"
@@ -9547,7 +9563,7 @@ function normalizeStaffLedgerEntryType(row) {
       const journalFormAmount = Number(String(byId('journalFormAmount')?.value ?? telleringDraft.journalFormAmount ?? '').replace(/,/g, '')) || 0;
       if (!(journalFormAmount > 0)) return showToast('Enter the Journal Value before saving');
       const journalFormMode = 'cash';
-      const jDate = byId('journalDate')?.value || telleringDraft.journalDate || '';
+      const jDate = normalizeJournalDate(byId('journalDate')?.value ?? telleringDraft.journalDate);
       const jDateErr = validateJournalDate(jDate);
       if (jDateErr) return showToast(jDateErr);
       const jConfirmed = byId('journalConfirmedBy')?.value.trim() || '';
@@ -9640,7 +9656,7 @@ function normalizeStaffLedgerEntryType(row) {
       const rowTotal = journal.reduce((s, r) => s + Number(r.amount || 0), 0);
       if (Math.abs(rowTotal - journalFormAmount) > 0.01) return showToast(`Journal does not balance — row total ${money(rowTotal)} must equal the Journal Value ${money(journalFormAmount)}`);
       const journalFormMode = 'cash';
-      const jDate = byId('journalDate')?.value || telleringDraft.journalDate || '';
+      const jDate = normalizeJournalDate(byId('journalDate')?.value ?? telleringDraft.journalDate);
       const jDateErr = validateJournalDate(jDate);
       if (jDateErr) return showToast(jDateErr);
       const jConfirmed = byId('journalConfirmedBy')?.value.trim() || '';
