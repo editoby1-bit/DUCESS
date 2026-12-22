@@ -3642,7 +3642,7 @@ function hideProcessing() {
       save();
       renderWorkspace();
     });
-    qq('.tool-tab').forEach(btn => btn.onclick = () => {
+    qq('.tool-tab[data-tool]').forEach(btn => btn.onclick = () => {
       const nextTool = btn.dataset.tool;
       if (state.ui.tool === nextTool) {
         state.ui.tool = null;
