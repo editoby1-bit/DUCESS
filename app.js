@@ -3588,12 +3588,21 @@ function hideProcessing() {
         // Account Opening form for that type. Everything else is unchanged.
         const toolBtn = (t) => module.tools.includes(t) ? `<button class="tool-tab ${state.ui.tool===t?'active':''}" data-tool="${t}" ${hasPermission(t)?'':'disabled'}>${TOOL_LABELS[t]}</button>` : '';
         state.ui.tellerGroupOpen ||= {};
-        const openingTypes = [['customer','Customer Account'],['staff_salary','Staff Account'],['income','Income Account'],['expense','Expenses Account'],['staff_operational','Teller Account'],['cash_officer_account','Cash Officer Account'],['treasury','Treasury Account']];
+        const openingTypes = [['customer','Customer Account'],['staff_salary','Staff Account'],['income','Income Account'],['expense','Expenses Account']];
+        const operationalTypes = [['cash_officer_account','Cash Officer Account'],['staff_operational','Teller Account'],['treasury','Treasury Account']];
         const curOpenType = state.ui.tool === 'account_opening' ? (state.ui.accountOpeningDraft?.opKind === 'cash_officer' ? 'cash_officer_account' : (state.ui.accountOpeningDraft?.accountType || 'customer')) : '';
         const openingOpen = !!state.ui.tellerGroupOpen.cs_opening || state.ui.tool === 'account_opening';
+        const operationalOpen = !!state.ui.tellerGroupOpen.cs_operational;
         const canOpen = hasPermission('account_opening');
+        const openingOptions = (types) => types.map(([value, label]) => `<button type="button" class="tool-tab ${curOpenType === value ? 'active' : ''}" data-open-acct-type="${value}" ${canOpen ? '' : 'disabled'}>${label}</button>`).join('');
         const openingGroup = module.tools.includes('account_opening') ? `<button type="button" class="tool-group-toggle ${openingOpen ? 'open' : ''}" data-posting-group="cs_opening">${TOOL_LABELS.account_opening} <span class="tool-group-caret">${openingOpen ? '▾' : '▸'}</span></button>
-          <div class="tool-group-body ${openingOpen ? '' : 'hidden'}">${openingTypes.map(([v, l]) => `<button class="tool-tab ${curOpenType===v?'active':''}" data-open-acct-type="${v}" ${canOpen?'':'disabled'}>${l}</button>`).join('')}</div>` : '';
+          <div class="tool-group-body ${openingOpen ? '' : 'hidden'}">
+            ${openingOptions(openingTypes)}
+            <button type="button" class="tool-tab" data-posting-group="cs_operational" aria-expanded="${operationalOpen}" aria-controls="operationalOpeningOptions">Operational Accounts <span aria-hidden="true">${operationalOpen ? '▾' : '▸'}</span></button>
+            <div id="operationalOpeningOptions" class="tool-group-body ${operationalOpen ? '' : 'hidden'}" style="padding-inline-start:10px">
+              ${openingOptions(operationalTypes)}
+            </div>
+          </div>` : '';
         return `<div class="tool-columns tellering-mixed-columns tellering-tools-only">
           ${toolBtn('check_balance')}
           ${openingGroup}
