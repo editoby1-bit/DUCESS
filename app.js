@@ -3832,6 +3832,12 @@ function hideProcessing() {
     // 'staff_operational' type also supports Cash Officers. Vaults use the
     // separate business account type 'treasury'.
     const opKind = openingDraft.opKind === 'cash_officer' ? 'cash_officer' : 'teller';
+    const existingCashOfficerAccounts = opKind === 'cash_officer'
+      ? (state.staff || [])
+        .filter(s => s.is_active !== false && s.active !== false && staffHasRole(s, 'cash_officer'))
+        .map(s => ({ name: s.name, number: staffOperationalAccountNumber(s.id) }))
+        .filter(account => account.number)
+      : [];
     const staffOptions = (state.staff || [])
       .filter(s => s.is_active !== false && s.active !== false)
       .filter(s => !isStaffOp || isEligibleForOperationalAccount(s, opKind))
@@ -3859,7 +3865,8 @@ function hideProcessing() {
                 <option value="">— Select ${opKind === 'cash_officer' ? 'Cash Officer' : 'Teller Staff Member'} —</option>
                 ${staffOptions}
               </select>
-              ${opKind === 'cash_officer' && !staffOptions ? '<div class="note">No eligible Cash Officer. Assign the role first, or check whether the officer already has an operational account or a pending request.</div>' : ''}
+              ${existingCashOfficerAccounts.map(account => `<div class="note">${escapeHtml(account.name || 'Cash Officer')} already has operational account <strong>${escapeHtml(account.number)}</strong>. Use this account for Cash Officer transactions.</div>`).join('')}
+              ${opKind === 'cash_officer' && !staffOptions && !existingCashOfficerAccounts.length ? '<div class="note">No Cash Officer is available for account opening. Assign the Cash Officer role or check for a pending request.</div>' : ''}
             </div>
           </div>
           ` : ''}
