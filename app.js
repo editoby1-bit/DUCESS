@@ -9471,13 +9471,14 @@ function normalizeStaffLedgerEntryType(row) {
       const targetStaff = customer.accountType === 'staff_operational'
         ? state.staff.find(member => [member.id, getStaffBackendId(member), member.staffCode].includes(customer.linkedStaffId))
         : null;
-      const operationalTransfer = targetStaff && (
-        (staffHasRole(staff, 'cash_officer') && staffHasRole(targetStaff, 'teller')) ||
+      const isCashOfficer = staffHasRole(staff, 'cash_officer');
+      const operationalTransfer = (treasuryPosting && isCashOfficer) || (targetStaff && (
+        (isCashOfficer && staffHasRole(targetStaff, 'teller')) ||
         (staffHasRole(staff, 'teller') && staffHasRole(targetStaff, 'cash_officer'))
-      );
+      ));
       const ownAccount = operationalTransfer ? state.customers.find(c => c.accountType === 'staff_operational' && [staff.id, getStaffBackendId(staff), staff.staffCode].includes(c.linkedStaffId)) : null;
       if (operationalTransfer && (!ownAccount || ownAccount.id === customer.id || isCustomerFrozen(ownAccount) || ownAccount.active === false)) {
-        return showToast('Open or activate your operational account before posting to another staff member');
+        return showToast('Open or activate your own operational account before making this transfer');
       }
       const source = kind === 'debit' ? customer : ownAccount;
       const destination = kind === 'debit' ? ownAccount : customer;
@@ -9490,7 +9491,7 @@ function normalizeStaffLedgerEntryType(row) {
       if (isCustomerFrozen(customer) || customer.active === false) { freezeInactiveCustomer(customer); save(); return showToast(customer.closed ? 'Closed account cannot accept transactions' : 'Frozen account cannot accept transactions'); }
       const amount = parseAmountInput('txAmount');
       if (!(amount > 0) || !Number.isFinite(amount)) return showToast('Enter a valid amount');
-      if (operationalTransfer && amount > getStaffOperationalBalance(source.linkedStaffId)) {
+      if (operationalTransfer && source.accountType === 'staff_operational' && amount > getStaffOperationalBalance(source.linkedStaffId)) {
         return showToast(`Debit exceeds the available balance in ${source.accountNumber}`);
       }
       if (kind === 'debit' && !manualCharge && !treasuryPosting && !operationalTransfer && amount > tillNow + 0.01) return showToast(`Debit exceeds your Till (${money(tillNow)})`);
