@@ -1551,14 +1551,26 @@ if (inserted.error) {
         // staff side a ledger line; both are written together.
         const srcKind = payload.sourceAccountId || payload.sourceAccountNumber ? await postingAccountKind(payload.sourceAccountId, payload.sourceAccountNumber) : null;
         const dstKind = await postingAccountKind(payload.targetAccountId, payload.targetAccountNumber);
-        if (payload.directStaffTransfer || (srcKind?.type === 'staff_operational' && dstKind?.type === 'staff_operational')) {
-          if (srcKind?.type !== 'staff_operational' || dstKind?.type !== 'staff_operational' ||
-              !srcKind.linkedStaffId || !dstKind.linkedStaffId || srcKind.linkedStaffId === dstKind.linkedStaffId ||
-              !Number.isFinite(amount) || amount <= 0) {
-            return defaultResult.err('INVALID_STAFF_TRANSFER', 'Choose two different operational accounts and a positive amount.');
+        const hasSource = Boolean(payload.sourceAccountId || payload.sourceAccountNumber);
+        const staffToStaff = srcKind?.type === 'staff_operational' && dstKind?.type === 'staff_operational';
+        if (!Number.isFinite(amount) || amount <= 0 || !dstKind || (hasSource && !srcKind) ||
+            (srcKind && srcKind.id === dstKind.id) ||
+            (srcKind?.type === 'staff_operational' && !srcKind.linkedStaffId) ||
+            (dstKind.type === 'staff_operational' && !dstKind.linkedStaffId)) {
+          return defaultResult.err('INVALID_STAFF_TRANSFER', 'Choose valid, different accounts and a positive amount.');
+        }
+        if (payload.directStaffTransfer) {
+          const staffToTreasury = [srcKind?.type, dstKind.type].includes('staff_operational') &&
+            [srcKind?.type, dstKind.type].includes('treasury');
+          const actorId = await resolveStaffUuid(client, requestRow.requested_by_staff_id);
+          if ((!staffToStaff && !staffToTreasury) || !actorId ||
+              ![srcKind?.linkedStaffId, dstKind.linkedStaffId].includes(actorId)) {
+            return defaultResult.err('INVALID_STAFF_TRANSFER', 'Direct posting must use your own operational account and another operational or Treasury account.');
           }
-          if (payload.directStaffTransfer && ![srcKind.linkedStaffId, dstKind.linkedStaffId].includes(await resolveStaffUuid(client, requestRow.requested_by_staff_id))) {
-            return defaultResult.err('INVALID_STAFF_TRANSFER', 'Direct posting must use your own operational account on one side.');
+        }
+        if (staffToStaff) {
+          if (srcKind.linkedStaffId === dstKind.linkedStaffId) {
+            return defaultResult.err('INVALID_STAFF_TRANSFER', 'Choose operational accounts belonging to different staff members.');
           }
           // The approved request contains both accounts. The teller and Cash Officer
           // statements derive both movements from it; the ledger stores one receipt.
@@ -1577,6 +1589,7 @@ if (inserted.error) {
         const srcIsBusiness = !!srcKind && srcKind.type !== 'staff_operational';
         const dstIsBusiness = !!dstKind && dstKind.type !== 'staff_operational';
         if (srcIsBusiness || dstIsBusiness) {
+          if (srcKind) plan.requiresAtomicCommit = true;
           const transactions = [];
           let cashLedger = null;
           if (srcKind) {
